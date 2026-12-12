@@ -2,6 +2,7 @@ package context
 
 import (
 	"encoding/base64"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -205,6 +206,8 @@ func (ue *AmfUe) AcceptUePolicyRegistration(access models.AccessType) uint64 {
 	if observer == nil {
 		return ue.UePolicyRegistrationRevision(access)
 	}
+	// The 5G-GUTI of this Accept was selected before it was encoded.
+	guti := ue.GetGuti()
 	ue.uePolicyRegistration.mu.Lock()
 	defer ue.uePolicyRegistration.mu.Unlock()
 	s := ue.policyRegistrationAccess(access)
@@ -212,10 +215,10 @@ func (ue *AmfUe) AcceptUePolicyRegistration(access models.AccessType) uint64 {
 		return 0
 	}
 	self := ue.servingAMF
-	if len(self.ServedGuamiList) == 0 || self.ServedGuamiList[0].PlmnId == nil {
+	guami, ok := uePolicyGuami(self.ServedGuamiList, guti)
+	if !ok {
 		return 0
 	}
-	guami := self.ServedGuamiList[0]
 	plmn := *guami.PlmnId
 	guami.PlmnId = &plmn
 	s.request = models.Pcf_UEPolCtrl_PolicyAssociationRequest{
@@ -233,6 +236,30 @@ func (ue *AmfUe) AcceptUePolicyRegistration(access models.AccessType) uint64 {
 	s.demand = !s.blocked
 	ue.emitPolicyRegistration(observer, access, s)
 	return s.registration
+}
+
+// uePolicyGuami selects the "guami" attribute of the UE policy association
+// request (TS 29.525 V17.11.0 clause 4.2.2.1). The PCF may use it to subscribe
+// to AMF status changes (TS 29.518 V17.18.0 clause 5.2.2.5.1), so it is the
+// served GUAMI that the UE's 5G-GUTI was allocated from (TS 23.003 V17.11.0
+// clause 2.10.1: <5G-GUTI> = <GUAMI><5G-TMSI>, 32-bit 5G-TMSI, i.e. 8 hex
+// digits in this AMF's string form). Without such a 5G-GUTI it falls back to
+// ServedGuamiList[0], the GUAMI that new 5G-GUTIs are allocated from.
+func uePolicyGuami(served []models.Guami, guti string) (models.Guami, bool) {
+	const tmsiDigits = 8
+	for _, guami := range served {
+		if guami.PlmnId == nil {
+			continue
+		}
+		prefix := guami.PlmnId.Mcc + guami.PlmnId.Mnc + guami.AmfId
+		if len(guti) == len(prefix)+tmsiDigits && strings.EqualFold(guti[:len(prefix)], prefix) {
+			return guami, true
+		}
+	}
+	if len(served) == 0 || served[0].PlmnId == nil {
+		return models.Guami{}, false
+	}
+	return served[0], true
 }
 
 func (ue *AmfUe) CompleteUePolicyRegistration(access models.AccessType, token uint64, verified bool) {

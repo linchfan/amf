@@ -2887,7 +2887,7 @@ func cleanupDeregistrationResources(ue *context.AmfUe, anType models.AccessType,
 				return stale()
 			}
 		} else {
-			ue.GmmLog.Warn("Deregistration SM resource release failed")
+			logDeregistrationNFFailure(ue, fmt.Sprintf("SM context release [pduSessionID: %d]", sm.ID), problem, err)
 		}
 	}
 	retainAccess := ue.UePolicyDeregistrationRetainsAccess(token)
@@ -2911,7 +2911,7 @@ func cleanupDeregistrationResources(ue *context.AmfUe, anType models.AccessType,
 			return stale()
 		}
 		if problem != nil || err != nil {
-			ue.GmmLog.Warn("Deregistration AM policy resource delete failed")
+			logDeregistrationNFFailure(ue, "AM policy association delete", problem, err)
 		}
 	}
 	if resources.ContextValid {
@@ -2922,7 +2922,7 @@ func cleanupDeregistrationResources(ue *context.AmfUe, anType models.AccessType,
 			problem, err := api.UnsubscribeSDMResource(resources.SDMURI, resources.UDMID,
 				resources.SUPI, resources.SubscriptionID)
 			if problem != nil || err != nil {
-				ue.GmmLog.Warn("Deregistration SDM unsubscribe failed")
+				logDeregistrationNFFailure(ue, "SDM unsubscribe", problem, err)
 			}
 			if !ue.WithUePolicyDeregistrationCleanup(token, func() {
 				if ue.SdmSubscriptionId == resources.SubscriptionID && ue.NudmSDMUri == resources.SDMURI &&
@@ -2946,7 +2946,7 @@ func cleanupDeregistrationResources(ue *context.AmfUe, anType models.AccessType,
 			}
 			problem, err := api.PurgeUECMResource(resources.UECMURI, resources.UDMID, resources.SUPI, resources.Guami, access)
 			if problem != nil || err != nil {
-				ue.GmmLog.Warn("Deregistration UECM purge failed")
+				logDeregistrationNFFailure(ue, fmt.Sprintf("UECM purge [%s]", access), problem, err)
 			}
 			if !ue.WithUePolicyDeregistrationCleanup(token, func() {
 				if ue.NudmUECMUri == resources.UECMURI && ue.UdmId == resources.UDMID {
@@ -2972,6 +2972,21 @@ func cleanupDeregistrationResources(ue *context.AmfUe, anType models.AccessType,
 		}
 	}
 	return nil
+}
+
+// logDeregistrationNFFailure records why an SMF, PCF or UDM operation of the
+// deregistration failed; the deregistration itself continues (e.g. TS 23.502
+// V17.11.0 clause 4.2.2.3.2 step 2 SM context release, step 6 AM policy
+// association termination). It prints the ProblemDetails of the error response
+// (TS 29.500 V17.16.0 clause 5.2.7.2, "cause" attribute) or, when no response
+// was received, the transport error.
+func logDeregistrationNFFailure(ue *context.AmfUe, operation string, problem *models.ProblemDetails, err error) {
+	switch {
+	case problem != nil:
+		ue.GmmLog.Warnf("Deregistration %s failed Problem[%+v]", operation, problem)
+	case err != nil:
+		ue.GmmLog.Warnf("Deregistration %s failed Error[%+v]", operation, err)
+	}
 }
 
 func finishDeregistrationAccesses(ue *context.AmfUe, token context.UePolicyDeregistrationToken,
