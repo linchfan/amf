@@ -37,7 +37,7 @@ TS 23.502 V17.11.0 §4.2.2.2.2（General Registration）的順序是：
    - 安全上下文有效；
    - 3GPP access。
 
-為什麼要等到 Registration Complete：PCF 收到 Create 後會立刻用 N1N2MessageTransfer 送 UE policy（reference PCF `AllenHung123/pcf` 84be849 在回 201 之後就啟動 delivery）。如果在 step 21b 送 Create，這時 AMF 的 `OnGoing` 還是 Registration，依 TS 29.518 V17.18.0 §5.2.2.3.1.2，AMF 必須回 409 `TEMPORARY_REJECT_REGISTRATION_ONGOING`。這個 409 不帶 `retryAfter`，reference PCF 收到後不會重試，第一次 URSP 下發就會掉。等 registration 完成再 Create，可以避開這個競態。
+為什麼要等到 Registration Complete：PCF 收到 Create 後會立刻用 N1N2MessageTransfer 送 UE policy。如果在 step 21b 送 Create，這時 AMF 的 `OnGoing` 還是 Registration，依 TS 29.518 V17.18.0 §5.2.2.3.1.2，AMF 回 409 `TEMPORARY_REJECT_REGISTRATION_ONGOING`；本實作的回應不帶 `retryAfter`。舊版 reference PCF `AllenHung123/pcf` 84be849 收到這個回應後不會重試，第一次 URSP 下發會掉。Demo 版 PCF `7167654`（與 `AllenHung123/pcf` 2679f86 程式碼相同）行為不同：收到暫時性拒絕時，重試的優先順序是：有有效的 `retryAfter` 就按指定時間排程重試；否則若已協商 connectivity trigger，就等待 `CON_STATE_CH CONNECTED` 事件；兩者都沒有時，按本地設定的間隔排程重試，預設 2 秒。排程仍須符合條件及次數限制，最多 5 次嘗試（含第一次）。等 registration 完成再 Create 可以避免這個競態及額外的 409，減少 PTI 消耗和 PCF `delivery_total{result="failed"}` 計數。是否移回 step 21b，仍須端到端驗證重試窗口是否足夠。
 
 代價：
 
@@ -70,10 +70,10 @@ Deregistration SDM unsubscribe failed Error[dial tcp ...: connection refused]
 | # | 限制 | 說明 | 狀態 |
 |---|---|---|---|
 | 1 | Create 時機偏離 step 21b | 見 §2.1 | 刻意設計 |
-| 2 | 409 `ASSOCIATION_EXISTS` 沒有 Location | TS 29.525 V17.11.0 沒有定義 POST `/policies` 回 409：Table 5.3.2.3.1-3 只列 201、400，Table 5.7.3-1 也沒有這個 cause。reference PCF 對同一個 SUPI 收到不同的 request 時回 409，但不告訴 AMF 既有 association 在哪裡，AMF 也就刪不掉它 | 5bcaf97：這個 SUPI 之後都不會再 Create，直到 AMF 重啟。`ursp/supi-recovery`：改成有限次重試，仍然無法刪除未知的 association |
-| 3 | Create 結果不確定（timeout、5xx、201 格式錯誤） | TS 29.525 V17.11.0 Table 5.3.1-1 只能用 polAssoId 查 association，沒有用 SUPI 查的方法 | 5bcaf97：停在 CreateUnknown，擋住同一個 SUPI。`ursp/supi-recovery`：在 backoff 之後重送**完全相同**的 POST。這依賴 reference PCF「相同 request 回既有 association」的行為，不是 TS 29.525 規定的；換成別的 PCF，重送可能建出第二個 association（推論） |
-| 4 | Delete 失敗 | 未確認的 Delete 會留在 DeletePending | 5bcaf97：不會自動重試，而且擋住同一個 SUPI 的新 UE context。`ursp/supi-recovery`：依 1s／2s／4s 重試，用完次數就放棄並記 log，不再擋住這個 SUPI |
-| 5 | 沒有持久化 | association 狀態只放在記憶體。AMF 重啟後，PCF 上可能留下沒人刪的 association | 未處理。5bcaf97 在 shutdown 時如果還有未完成的紀錄，會跳過 NRF deregistration；`ursp/supi-recovery` 改成一律 deregister，並逐筆記錄未完成的紀錄 |
+| 2 | 409 `ASSOCIATION_EXISTS` 沒有 Location | TS 29.525 V17.11.0 沒有定義 POST `/policies` 回 409：Table 5.3.2.3.1-3 只列 201、400，Table 5.7.3-1 也沒有這個 cause。reference PCF 對同一個 SUPI 收到不同的 request 時回 409，但不告訴 AMF 既有 association 在哪裡 | 5bcaf97：這個 SUPI 之後都不會再 Create，直到 AMF 重啟。`ursp/supi-recovery`：有限次重試；同 SUPI 的新 Create 收到帶 `ASSOCIATION_EXISTS` cause 的 409 時，`reviveSameSupiLocked` 可喚醒記憶體中符合條件的 exhausted 舊 owner，見限制 3、4。AMF 若不知道舊 association 的位置，仍無法直接刪除 |
+| 3 | Create 結果不確定（timeout、5xx、201 格式錯誤） | TS 29.525 V17.11.0 Table 5.3.1-1 只能用 polAssoId 查 association，沒有用 SUPI 查的方法 | 5bcaf97：停在 CreateUnknown，擋住同一個 SUPI。`ursp/supi-recovery`：在 backoff 之後重送**完全相同**的 POST。這依賴 reference PCF「相同 request 回既有 association」的行為，不是 TS 29.525 規定的；換成別的 PCF，重送可能建出第二個 association（推論）。用完重試後，若保有原 request，同 SUPI 的新 Create 收到 409 `ASSOCIATION_EXISTS` 可喚醒它再重送；結果仍可能不確定 |
+| 4 | Delete 失敗 | 未確認的 Delete 會留在 DeletePending | 5bcaf97：不會自動重試，而且擋住同一個 SUPI 的新 UE context。`ursp/supi-recovery`：依 1s／2s／4s 重試，用完次數後標 exhausted 並記 log，不再擋住這個 SUPI。同 SUPI 的新 Create 收到 409 `ASSOCIATION_EXISTS` 可喚醒這筆舊紀錄再送 Delete；喚醒後舊 owner 會再次擋住新 Create。若 Delete 成功，清理完成後新 Create 才能繼續；若 Delete 再次失敗而舊 owner 又標為 exhausted，它就不再阻擋，新 owner 在自身重試次數及其他條件允許時仍可再次 Create，可能再次收到 409。不能直接移除 exhausted 紀錄，否則會失去這條恢復途徑 |
+| 5 | 沒有持久化 | association 狀態只放在記憶體。AMF 重啟後舊 owner 紀錄消失，PCF 上可能留下 AMF 無法定位及刪除的 association；此時 409 也無法喚醒已消失的紀錄 | 未處理。5bcaf97 在 shutdown 時如果還有未完成的紀錄，會跳過 NRF deregistration；`ursp/supi-recovery` 改成一律 deregister，並逐筆記錄未完成的紀錄 |
 | 6 | 只有 3GPP access 會觸發 Create | ready 的條件限定 3GPP access | 未處理 |
 | 7 | NF profile 沒有 `apiPrefix` | `InitNFService` 只填 FQDN／IP endpoint。和 free5gc v4.3.0 SMF 混用時，SMF 找不到 Namf 的 base path，要對 NRF 上的 AMF profile 做 apiPrefix PATCH（推論，未實測） | 未處理 |
 | 8 | Go 1.27 panic | 見 §3 | `ursp/go127-http2-transport` |
