@@ -816,3 +816,84 @@ func TestUePolicyAssociationContextFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestUePolicyDeleteAbsentClassification(t *testing.T) {
+	cases := []struct {
+		name              string
+		status            int
+		contentType, body string
+		absent            bool
+	}{
+		{"valid", 404, "application/problem+json", `{"status":404,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, true},
+		{"status omitted", 404, "application/json", `{"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, true},
+		{"status uppercase null", 404, "application/json", `{"Status":null,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false},
+		{"status uppercase valid", 404, "application/json", `{"Status":404,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, true},
+		{
+			"duplicate status", 404, "application/json",
+			`{"status":500,"status":404,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false,
+		},
+		{
+			"duplicate status case", 404, "application/json",
+			`{"status":404,"STATUS":404,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false,
+		},
+		{
+			"duplicate cause", 404, "application/json",
+			`{"cause":"CONTEXT_NOT_FOUND","cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false,
+		},
+		{
+			"duplicate cause case", 404, "application/json",
+			`{"cause":"POLICY_ASSOCIATION_NOT_FOUND","CAUSE":"POLICY_ASSOCIATION_NOT_FOUND"}`, false,
+		},
+		{"status zero", 404, "application/problem+json", `{"status":0,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false},
+		{"status null", 404, "application/problem+json", `{"status":null,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false},
+		{"status mismatch", 404, "application/problem+json", `{"status":500,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false},
+		{"status string", 404, "application/problem+json", `{"status":"404","cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false},
+		{"context", 404, "application/problem+json", `{"status":404,"cause":"CONTEXT_NOT_FOUND"}`, false},
+		{"cleanup pending", 404, "application/problem+json", `{"status":404,"cause":"AMF_CLEANUP_PENDING"}`, false},
+		{"other cause", 404, "application/problem+json", `{"status":404,"cause":"RESOURCE_URI_STRUCTURE_NOT_FOUND"}`, false},
+		{"missing cause", 404, "application/problem+json", `{"status":404}`, false},
+		{"empty", 404, "application/problem+json", ``, false},
+		{"html", 404, "text/html", `<html>404</html>`, false},
+		{"wrong content type", 404, "text/plain", `{"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false},
+		{"malformed", 404, "application/problem+json", `{"cause":`, false},
+		{
+			"wrong http status", 500, "application/problem+json",
+			`{"status":404,"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`, false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := uePolicyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				uePolicyWriteBody(t, w, []byte(tc.body))
+			})
+			pcf := uePolicyAssociationPCF(c)
+			got := c.UEPolicyControlDelete(t.Context(), pcf, uePolicyAssociationRef(pcf, "a"))
+			require.Equal(t, tc.status, got.StatusCode)
+			require.Equal(t, tc.body, string(got.RawBody))
+			if tc.absent {
+				require.NoError(t, got.Err)
+				require.Equal(t, UePolicyDeleteConfirmedAbsent, got.Outcome)
+				require.Equal(t, "POLICY_ASSOCIATION_NOT_FOUND", got.Problem.Cause)
+				require.Equal(t, amf_context.UePolicyDeleteCompleted, got.ContextResult())
+			} else {
+				require.Error(t, got.Err)
+				require.Equal(t, UePolicyDeleteUnconfirmed, got.Outcome)
+				require.Equal(t, amf_context.UePolicyDeleteRetry, got.ContextResult())
+			}
+		})
+	}
+}
+
+func TestUePolicyDeleteAbsentOversizedBody(t *testing.T) {
+	c := uePolicyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusNotFound)
+		uePolicyWriteBody(t, w, []byte(`{"cause":"POLICY_ASSOCIATION_NOT_FOUND"}`+strings.Repeat(" ", uePolicyResponseLimit)))
+	})
+	pcf := uePolicyAssociationPCF(c)
+	got := c.UEPolicyControlDelete(t.Context(), pcf, uePolicyAssociationRef(pcf, "a"))
+	require.ErrorIs(t, got.Err, ErrUePolicyBodyLimit)
+	require.Equal(t, UePolicyDeleteUnconfirmed, got.Outcome)
+}

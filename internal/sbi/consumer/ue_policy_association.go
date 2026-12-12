@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -58,7 +59,7 @@ type UePolicyDeleteOutcome uint8
 
 const (
 	UePolicyDeleteConfirmedDeleted UePolicyDeleteOutcome = iota + 1
-	// Reserved until a trustworthy absent-resource contract has been agreed.
+	// TS 29.525 V17.11.0 clause 5.7.3 identifies an absent UE policy association.
 	UePolicyDeleteConfirmedAbsent
 	UePolicyDeleteUnconfirmed
 )
@@ -188,6 +189,43 @@ func uePolicyProblem(response *http.Response, body []byte) *models.ProblemDetail
 		return nil
 	}
 	return problem
+}
+
+// Only an unambiguous 404 identifying the missing association confirms absence
+// (TS 29.525 V17.11.0 clause 5.7.3). The body must already be fully read.
+func uePolicyDeleteConfirmedAbsent(status int, problem *models.ProblemDetails, body []byte) bool {
+	if status != http.StatusNotFound || problem == nil || problem.Cause != "POLICY_ASSOCIATION_NOT_FOUND" {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return false
+	}
+	seenStatus, seenCause := false, false
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return false
+		}
+		switch {
+		case strings.EqualFold(key.(string), "status"):
+			var code int
+			if seenStatus || string(value) == "null" || json.Unmarshal(value, &code) != nil || code != http.StatusNotFound {
+				return false
+			}
+			seenStatus = true
+		case strings.EqualFold(key.(string), "cause"):
+			if seenCause {
+				return false
+			}
+			seenCause = true
+		}
+	}
+	return true
 }
 
 // Only explicit rejection causes in the reference PCF contract establish a
@@ -359,6 +397,10 @@ func (s *npcfService) UEPolicyControlDelete(
 		return out
 	}
 	out.Problem = uePolicyProblem(response, out.RawBody)
+	if uePolicyDeleteConfirmedAbsent(out.StatusCode, out.Problem, out.RawBody) {
+		out.Outcome = UePolicyDeleteConfirmedAbsent
+		return out
+	}
 	out.Err = fmt.Errorf("UE policy delete HTTP %d", out.StatusCode)
 	return out
 }

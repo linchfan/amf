@@ -140,7 +140,8 @@ func TestUePolicyCoordinatorConflictRevivesOldCleanup(t *testing.T) {
 				exists.Store(true)
 				return succeeded(nil)
 			},
-			remove: func(context.Context, amf_context.UePolicyAssociationRef) consumer.UePolicyDeleteResponse {
+			remove: func(context.Context, amf_context.UePolicyAssociationRef,
+			) consumer.UePolicyDeleteResponse {
 				if int(deletes.Add(1)) <= 1+len(DefaultRetryBackoff) {
 					return unconfirmedDelete() // PCF unreachable for the whole first budget
 				}
@@ -191,6 +192,108 @@ func TestUePolicyCoordinatorShutdownExpeditesPendingRetry(t *testing.T) {
 		status := statusFor(t, c, ue)
 		require.True(t, status.Exhausted)
 		require.Equal(t, amf_context.UePolicyDeletePending, status.Association.State)
+		assertCounts(t, api, 1, 1, 2)
+	})
+}
+
+func TestUePolicyCoordinatorAbsentAndUnconfirmed404(t *testing.T) {
+	for _, absent := range []bool{true, false} {
+		t.Run(map[bool]string{true: "confirmed absent", false: "unconfirmed"}[absent], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := &fakeConsumer{remove: func(context.Context, amf_context.UePolicyAssociationRef,
+				) consumer.UePolicyDeleteResponse {
+					if absent {
+						return consumer.UePolicyDeleteResponse{Outcome: consumer.UePolicyDeleteConfirmedAbsent, StatusCode: 404}
+					}
+					return consumer.UePolicyDeleteResponse{
+						Outcome: consumer.UePolicyDeleteUnconfirmed, StatusCode: 404, Err: errors.New("unconfirmed 404"),
+					}
+				}}
+				c, amf, old := fixture(t, api, Options{})
+				require.NoError(t, c.Observe(old, testSUPI, event(1, true)))
+				synctest.Wait()
+				amf.RetireUePolicyOwner(old, testSUPI)
+				synctest.Wait()
+				if absent {
+					require.Equal(t, amf_context.UePolicyClosed, old.UePolicyAssociationSnapshot().State)
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					assertCounts(t, api, 1, 1, 1)
+				} else {
+					require.True(t, statusFor(t, c, old).RetryPending)
+					time.Sleep(8 * time.Second)
+					synctest.Wait()
+					require.True(t, statusFor(t, c, old).Exhausted)
+					require.Equal(t, amf_context.UePolicyDeletePending, old.UePolicyAssociationSnapshot().State)
+					assertCounts(t, api, 1, 1, 4)
+				}
+			})
+		})
+	}
+}
+
+func TestUePolicyCoordinatorConflictRevivedDeleteAbsent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var exists atomic.Bool
+		var deletes atomic.Int32
+		api := &fakeConsumer{
+			create: func(context.Context, models.Pcf_UEPolCtrl_PolicyAssociationRequest) consumer.UePolicyCreateResponse {
+				if exists.Load() {
+					return associationExists()
+				}
+				exists.Store(true)
+				return succeeded(nil)
+			},
+			remove: func(context.Context, amf_context.UePolicyAssociationRef,
+			) consumer.UePolicyDeleteResponse {
+				if deletes.Add(1) <= 4 {
+					return consumer.UePolicyDeleteResponse{
+						Outcome: consumer.UePolicyDeleteUnconfirmed, StatusCode: 404, Err: errors.New("unconfirmed 404"),
+					}
+				}
+				exists.Store(false)
+				return consumer.UePolicyDeleteResponse{Outcome: consumer.UePolicyDeleteConfirmedAbsent, StatusCode: 404}
+			},
+		}
+		c, amf, old := fixture(t, api, Options{})
+		require.NoError(t, c.Observe(old, testSUPI, event(1, true)))
+		synctest.Wait()
+		newer := &amf_context.AmfUe{}
+		amf.AddAmfUeToUePool(newer, testSUPI)
+		require.NoError(t, c.Observe(newer, testSUPI, event(1, true)))
+		time.Sleep(7500 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, amf_context.UePolicyClosed, old.UePolicyAssociationSnapshot().State)
+		require.True(t, statusFor(t, c, newer).AssociationConflict)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, amf_context.UePolicyActive, newer.UePolicyAssociationSnapshot().State)
+		assertCounts(t, api, 3, 3, 5)
+	})
+}
+
+func TestUePolicyCoordinatorShutdownDeleteAbsent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		api := &fakeConsumer{remove: func(context.Context, amf_context.UePolicyAssociationRef,
+		) consumer.UePolicyDeleteResponse {
+			if calls.Add(1) == 1 {
+				return consumer.UePolicyDeleteResponse{
+					Outcome: consumer.UePolicyDeleteUnconfirmed, StatusCode: 404, Err: errors.New("unconfirmed 404"),
+				}
+			}
+			return consumer.UePolicyDeleteResponse{Outcome: consumer.UePolicyDeleteConfirmedAbsent, StatusCode: 404}
+		}}
+		c, amf, ue := fixture(t, api, Options{})
+		require.NoError(t, c.Observe(ue, testSUPI, event(1, true)))
+		synctest.Wait()
+		amf.RetireUePolicyOwner(ue, testSUPI)
+		synctest.Wait()
+		require.True(t, statusFor(t, c, ue).RetryPending)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		require.NoError(t, c.Shutdown(ctx))
+		require.Equal(t, amf_context.UePolicyClosed, ue.UePolicyAssociationSnapshot().State)
 		assertCounts(t, api, 1, 1, 2)
 	})
 }
