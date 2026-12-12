@@ -108,7 +108,11 @@ func (t *uePolicySingleAttemptTransport) RoundTrip(req *http.Request) (*http.Res
 		}
 		wire = secure
 	}
-	transport := &http2.Transport{ReadIdleTimeout: t.readIdle, PingTimeout: t.ping}
+	transport, err := newUePolicyHTTP2Transport(t.readIdle, t.ping)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
 	cc, err := transport.NewClientConn(wire)
 	if err != nil {
 		cleanup()
@@ -126,6 +130,27 @@ func (t *uePolicySingleAttemptTransport) RoundTrip(req *http.Request) (*http.Res
 		closeUePolicySocket(cc)
 	}}
 	return response, nil
+}
+
+// newUePolicyHTTP2Transport returns an HTTP/2 transport whose NewClientConn
+// accepts an already dialed connection: plain TCP for "http" (h2c with prior
+// knowledge, RFC 9113 §3.3) or the negotiated TLS connection for "https".
+//
+// A zero-value http2.Transport must not be used for this. With Go 1.27 and
+// golang.org/x/net v0.55.0 (build constraint "go1.27 && !http2legacy") the
+// http2.Transport wraps a net/http.Transport, and NewClientConn dereferences
+// that wrapped transport without initializing it first, so the first call
+// panics with a nil pointer. ConfigureTransports links a fresh net/http
+// Transport in both the wrapped and the legacy x/net implementation, so the
+// same code works with Go 1.26.x and Go 1.27.x. The connection is still never
+// put into a pool: ClientConn.RoundTrip sends the request exactly once.
+func newUePolicyHTTP2Transport(readIdle, ping time.Duration) (*http2.Transport, error) {
+	transport, err := http2.ConfigureTransports(&http.Transport{})
+	if err != nil {
+		return nil, err
+	}
+	transport.ReadIdleTimeout, transport.PingTimeout = readIdle, ping
+	return transport, nil
 }
 
 type uePolicyOperationBody struct {

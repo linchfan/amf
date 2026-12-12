@@ -373,3 +373,57 @@ func TestUePolicyTransportTLSAndSettings(t *testing.T) {
 		})
 	}
 }
+
+// Regression test for the Go 1.27 panic. With Go 1.27 and x/net v0.55.0 (no
+// http2legacy tag) a zero-value http2.Transport dereferences a nil
+// *net/http.Transport in NewClientConn, so the first UE policy request crashed
+// the caller. The single-attempt transport must keep using HTTP/2 with prior
+// knowledge on a plain TCP connection (the frame peer rejects anything that
+// does not start with the HTTP/2 client preface) and send the request once.
+func TestUePolicyTransportPriorKnowledgeNoPanic(t *testing.T) {
+	peer := newUePolicyFramePeer(t, uePolicyPeerOK)
+	transport := &uePolicySingleAttemptTransport{readIdle: 3 * time.Second, ping: 4 * time.Second}
+	ctx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, peer.root()+uePolicyTestCollection,
+		bytes.NewReader([]byte(`{}`)))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := roundTripNoPanic(t, transport, request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, response.StatusCode)
+	require.Equal(t, 2, response.ProtoMajor)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"suppFeat":"0"}`, string(body))
+	require.NoError(t, response.Body.Close())
+	peer.close()
+	require.EqualValues(t, 1, peer.connections.Load())
+	require.EqualValues(t, 1, peer.headers.Load())
+	r := peer.takeRequest()
+	require.Equal(t, http.MethodPost, r.method)
+	require.Equal(t, uePolicyTestCollection, r.path)
+	require.JSONEq(t, `{}`, string(r.body))
+}
+
+// roundTripNoPanic sends request once and turns a panic inside the transport
+// into a test failure instead of crashing the test binary. It returns the
+// response directly (not through a closure) so that the caller owns and closes
+// the body.
+func roundTripNoPanic(t *testing.T, rt http.RoundTripper, request *http.Request) (*http.Response, error) {
+	t.Helper()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Fatalf("RoundTrip panicked: %v", recovered)
+		}
+	}()
+	return rt.RoundTrip(request)
+}
+
+func TestUePolicyHTTP2TransportSettings(t *testing.T) {
+	transport, err := newUePolicyHTTP2Transport(3*time.Second, 4*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, 3*time.Second, transport.ReadIdleTimeout)
+	require.Equal(t, 4*time.Second, transport.PingTimeout)
+	require.Nil(t, transport.TLSClientConfig, "TLS is negotiated by RoundTrip, not by this transport")
+}

@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	amf_context "github.com/free5gc/amf/internal/context"
+	"github.com/free5gc/amf/internal/logger"
 	"github.com/free5gc/amf/internal/sbi/consumer"
 	"github.com/free5gc/amf/pkg/factory"
 	"github.com/free5gc/openapi/models"
@@ -23,6 +26,9 @@ var (
 	ErrEvent      = errors.New("invalid or stale UE policy registration event")
 	ErrQueueFull  = errors.New("UE policy queue is full; work remains recorded")
 	ErrUnresolved = errors.New("UE policy cleanup or reconciliation remains unresolved")
+	// ErrPanic marks an operation whose consumer call panicked. The panic is
+	// recovered so that one UE cannot terminate the AMF process.
+	ErrPanic = errors.New("UE policy operation panicked")
 )
 
 // Consumer must honor cancellation and return an outcome for every call. The
@@ -368,11 +374,7 @@ func (c *Coordinator) worker() {
 			revision := w.revision
 			state := w.ue.UePolicyAssociationSnapshot().State
 			c.mu.Unlock()
-			if state == amf_context.UePolicyDeletePending {
-				c.delete(w)
-			} else {
-				c.create(w, revision)
-			}
+			c.run(w, state, revision)
 			c.mu.Lock()
 			w.running = false
 			w.cancel = nil
@@ -380,6 +382,75 @@ func (c *Coordinator) worker() {
 			c.mu.Unlock()
 		}
 	}
+}
+
+// run executes one queued operation. The consumer calls below already turn a
+// panic into the outcome of the operation in flight; this recover is the last
+// safety net for any other panic, so that the worker survives and the owner is
+// released (running=false) instead of the panic terminating the AMF.
+func (c *Coordinator) run(w *ownerWork, state amf_context.UePolicyAssociationState, revision uint64) {
+	defer func() {
+		if p := recover(); p != nil {
+			logUePolicyPanic("worker", p)
+			c.recordError(w, fmt.Errorf("%w in worker: %v", ErrPanic, p))
+		}
+	}()
+	if state == amf_context.UePolicyDeletePending {
+		c.delete(w)
+	} else {
+		c.create(w, revision)
+	}
+}
+
+func logUePolicyPanic(stage string, p any) {
+	logger.CtxLog.Errorf("UE policy %s panic recovered: %v\n%s", stage, p, debug.Stack())
+}
+
+// discover, createCall and deleteCall isolate consumer panics (for example the
+// Go 1.27 x/net/http2 NewClientConn panic). A panic is treated like any other
+// failure of that step: discovery fails before anything is reserved, a Create
+// whose outcome is unknown becomes CreateUnknown (never a definite failure),
+// and a Delete stays DeletePending. The association state therefore converges
+// exactly as it does for a timeout.
+func (c *Coordinator) discover(ctx context.Context, request consumer.UePolicyPCFDiscoveryRequest,
+) (pcf amf_context.UePolicyPCF, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			logUePolicyPanic("PCF discovery", p)
+			pcf, err = amf_context.UePolicyPCF{}, fmt.Errorf("%w in PCF discovery: %v", ErrPanic, p)
+		}
+	}()
+	return c.api.DiscoverUePolicyPCF(ctx, request)
+}
+
+func (c *Coordinator) createCall(ctx context.Context, pcf amf_context.UePolicyPCF,
+	request models.Pcf_UEPolCtrl_PolicyAssociationRequest,
+) (response consumer.UePolicyCreateResponse) {
+	defer func() {
+		if p := recover(); p != nil {
+			logUePolicyPanic("create", p)
+			response = consumer.UePolicyCreateResponse{
+				Result: amf_context.UePolicyCreateResult{Outcome: amf_context.UePolicyCreateUncertain},
+				Err:    fmt.Errorf("%w in create: %v", ErrPanic, p),
+			}
+		}
+	}()
+	return c.api.UEPolicyControlCreate(ctx, pcf, request)
+}
+
+func (c *Coordinator) deleteCall(ctx context.Context, pcf amf_context.UePolicyPCF,
+	association amf_context.UePolicyAssociationRef,
+) (response consumer.UePolicyDeleteResponse) {
+	defer func() {
+		if p := recover(); p != nil {
+			logUePolicyPanic("delete", p)
+			response = consumer.UePolicyDeleteResponse{
+				Outcome: consumer.UePolicyDeleteUnconfirmed,
+				Err:     fmt.Errorf("%w in delete: %v", ErrPanic, p),
+			}
+		}
+	}()
+	return c.api.UEPolicyControlDelete(ctx, pcf, association)
 }
 
 func (c *Coordinator) create(w *ownerWork, revision uint64) {
@@ -405,7 +476,7 @@ func (c *Coordinator) create(w *ownerWork, revision uint64) {
 		c.recordError(w, err)
 		return
 	}
-	pcf, err := c.api.DiscoverUePolicyPCF(ctx, consumer.UePolicyPCFDiscoveryRequest{
+	pcf, err := c.discover(ctx, consumer.UePolicyPCFDiscoveryRequest{
 		Supi: w.supi, AMPolicyPCFID: event.AMPolicyPCFID,
 	})
 	if err != nil {
@@ -441,7 +512,7 @@ func (c *Coordinator) create(w *ownerWork, revision uint64) {
 		}
 		return
 	}
-	response := c.api.UEPolicyControlCreate(ctx, pcf, event.Request)
+	response := c.createCall(ctx, pcf, event.Request)
 	c.finishCreate(w, op, response)
 }
 
@@ -483,7 +554,7 @@ func (c *Coordinator) delete(w *ownerWork) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.options.CleanupTimeout)
 	defer cancel()
 	snapshot := op.Snapshot()
-	response := c.api.UEPolicyControlDelete(ctx, snapshot.PCF, snapshot.Association)
+	response := c.deleteCall(ctx, snapshot.PCF, snapshot.Association)
 	c.finishDelete(w, op, response)
 	// An unconfirmed delete retains DeletePending but is not automatically retried.
 }
