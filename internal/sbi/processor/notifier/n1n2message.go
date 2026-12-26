@@ -46,7 +46,8 @@ func NotifyN1N2TransferFailure(uri, resource string, cause models.Amf_Comm_N1N2M
 	_, err := client.N1N2MessageCollectionCollectionApi.
 		N1N2TransferFailureNotification(context.Background(), uri, &n1N2MsgTxfrFailureNotificationReq)
 	if err != nil {
-		HttpLog.Errorln(err.Error())
+		HttpLog.Errorf("Send N1N2TransferFailureNotification failed: callbackUri=%q, n1n2MsgDataUri=%q, cause=%s, error: %v",
+			uri, resource, cause, err)
 		return false
 	}
 	return true
